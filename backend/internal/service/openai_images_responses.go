@@ -4,18 +4,21 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -527,6 +530,41 @@ func buildOpenAIImagesCodexNativeURL(base string, endpoint string) string {
 		return base + "/images/edits"
 	}
 	return base + "/images/generations"
+}
+
+func isOpenAIImagesCodexNativeRetryableTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "server closed idle connection")
+}
+
+func doOpenAIImagesCodexNativeFreshHTTP(req *http.Request, proxyURL string) (*http.Response, error) {
+	if req == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	transport := &http.Transport{
+		IdleConnTimeout:   90 * time.Second,
+		ForceAttemptHTTP2: false,
+		TLSNextProto:      make(map[string]func(string, *tls.Conn) http.RoundTripper),
+	}
+	if trimmed := strings.TrimSpace(proxyURL); trimmed != "" {
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		if err := proxyutil.ConfigureTransportProxy(transport, parsed); err != nil {
+			return nil, err
+		}
+	}
+	client := &http.Client{Transport: transport}
+	return client.Do(req)
 }
 
 func shouldPassOpenAIImagesN(model string, n int) bool {
@@ -1643,6 +1681,19 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthCodexNative(
 	upstreamStart := time.Now()
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+	if err != nil && isOpenAIImagesCodexNativeRetryableTransportError(err) {
+		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Codex Images native transport error, retrying with fresh HTTP/1.1 client account_id=%d endpoint=%s error=%s", account.ID, parsed.Endpoint, sanitizeUpstreamErrorMessage(err.Error()))
+		retryReq, retryBuildErr := s.buildOpenAIImagesCodexNativeRequest(ctx, c, account, nativeBody, token, parsed.Endpoint)
+		if retryBuildErr != nil {
+			return nil, retryBuildErr
+		}
+		retryStart := time.Now()
+		resp, err = doOpenAIImagesCodexNativeFreshHTTP(retryReq, proxyURL)
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(retryStart).Milliseconds())
+		if err == nil {
+			upstreamReq = retryReq
+		}
+	}
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
