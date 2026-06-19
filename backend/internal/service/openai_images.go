@@ -35,6 +35,8 @@ const (
 	openAIImagesEditsURL       = "https://api.openai.com/v1/images/edits"
 
 	openAIChatGPTStartURL          = "https://chatgpt.com/"
+	openAIChatGPTCodexBaseURL      = "https://chatgpt.com/backend-api/codex"
+	openAIChatGPTCodexImagesOrigin = "codex-tui"
 	openAIChatGPTFilesURL          = "https://chatgpt.com/backend-api/files"
 	openAIImageBackendUserAgent    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	openAIImageMaxDownloadBytes    = 20 << 20 // 20MB per image download
